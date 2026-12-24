@@ -2,13 +2,9 @@
 name = "stock"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
 
 [dependencies]
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 
-[lints.rust]
-non_camel_case_types = "allow"
-
-[lints.clippy]
-upper_case_acronyms = "allow"
+[dev-dependencies]
+tempfile = "3.27.0"

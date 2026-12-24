@@ -21,57 +21,23 @@ A Claude Code skill that plans long tasks in four short documents: design, detai
 
 One of the pairs, in Rust: [the task](examples/stock/TASK.md), [fmplan](examples/stock/fmplan), [without](examples/stock/without).
 
-<sub>This is the pair where the judge preferred the build without fmplan. If the clock moves backwards, the fmplan build can promise one item to two orders.</sub>
+<sub>The judge preferred fmplan here. Known limit of that build: if the clock moves backwards, it can promise one item to two orders.</sub>
 
 <details>
 <summary><b>Reserve an order</b></summary>
 
-**fmplan** - [`src/ledger.rs`](examples/stock/fmplan/src/ledger.rs)
+**fmplan** - [`src/orders.rs`](examples/stock/fmplan/src/orders.rs)
 
 ```rust
-/// Holds every line for the order, or none of them.
-pub fn reserve_order(
-    tx: &Transaction,
-    order_id: &str,
-    lines: &OrderLines,
-    now: i64,
-) -> Result<(), Refusal> {
-    // A repeat must not reach the stock check: its own hold can use all the stock.
-    if let Some(order) = _find_order(tx, order_id, now)? {
-        match order.status {
-            OrderStatus::HELD | OrderStatus::CONFIRMED => {
-                return _check_repeat(order_id, &order, lines);
-            }
-            OrderStatus::CANCELLED | OrderStatus::EXPIRED => {}
-        }
-    }
-    _check_stock(&load_levels(tx, now)?, lines)?;
-    _write_hold(tx, order_id, lines, now)?;
-    Ok(())
-}
-
-/// Permits a repeated reserve only when it asks for the same lines.
-fn _check_repeat(order_id: &str, order: &Order, lines: &OrderLines) -> Result<(), Refusal> {
-    if order.lines == *lines {
-        return Ok(());
-    }
-    Err(Refusal::LINES_DIFFER {
-        order_id: order_id.to_string(),
-        status: order.status,
-    })
-}
-```
-
-**without** - [`src/orders.rs`](examples/stock/without/src/orders.rs)
-
-```rust
+/// Holds every line until now + 900, or none. A repeat of a held or confirmed order changes nothing.
 pub fn reserve_order(
     transaction: &Transaction,
+    now: i64,
     order_id: &str,
     lines: &OrderLines,
-    now: i64,
-) -> Result<(), StockError> {
-    if let Some(order) = _load_order(transaction, order_id, now)? {
+) -> Result<(), Failure> {
+    // A repeat must not reach the stock check: its own hold can make the SKU look short.
+    if let Some(order) = _find_order(transaction, now, order_id)? {
         match order.status {
             OrderStatus::HELD | OrderStatus::CONFIRMED => {
                 return _check_repeat(order_id, &order.lines, lines);
@@ -80,127 +46,28 @@ pub fn reserve_order(
         }
     }
 
-    let stock = _load_stock(transaction, lines)?;
-    // Store expiry permanently: a clock that moves backwards must not revive a hold
-    // whose stock goes to this order. A refusal rolls this back.
-    _expire_holds(transaction, now)?;
-    let held_by_sku = load_held(transaction, now)?;
-    let shortages = _find_shortages(lines, &stock, &held_by_sku);
-    if !shortages.is_empty() {
-        return Err(StockError::STOCK_SHORT(shortages));
-    }
-    _store_hold(transaction, order_id, lines, now)
+    _check_stock(transaction, now, lines)?;
+    _write_hold(transaction, now + _HOLD_SECONDS, order_id, lines)
 }
 
-/// A repeated reserve succeeds only with the same lines, and changes nothing.
 fn _check_repeat(
     order_id: &str,
     stored_lines: &OrderLines,
     lines: &OrderLines,
-) -> Result<(), StockError> {
+) -> Result<(), Failure> {
     if stored_lines != lines {
-        return Err(StockError::LINES_DIFFER(order_id.to_owned()));
+        return Err(Failure::LINES_DIFFER {
+            order_id: order_id.to_string(),
+        });
     }
     Ok(())
 }
-```
 
-</details>
-
-<details>
-<summary><b>Check the stock</b></summary>
-
-**fmplan** - [`src/ledger.rs`](examples/stock/fmplan/src/ledger.rs)
-
-```rust
-fn _check_stock(levels: &BTreeMap<String, Level>, lines: &OrderLines) -> Result<(), Refusal> {
+/// Fails with every short line, or with the first unknown SKU.
+fn _check_stock(transaction: &Transaction, now: i64, lines: &OrderLines) -> Result<(), Failure> {
     let mut shortages = Vec::new();
     for (sku, &wanted) in lines {
-        let level = levels
-            .get(sku)
-            .ok_or_else(|| Refusal::UNKNOWN_SKU(sku.clone()))?;
-        let available = level.available();
-        if i64::from(wanted) > available {
-            shortages.push(Shortage {
-                sku: sku.clone(),
-                wanted,
-                available,
-            });
-        }
-    }
-    if shortages.is_empty() {
-        return Ok(());
-    }
-    Err(Refusal::SHORT(shortages))
-}
-
-/// Returns every SKU with its level.
-pub fn load_levels(tx: &Transaction, now: i64) -> rusqlite::Result<BTreeMap<String, Level>> {
-    let mut statement = tx.prepare(
-        "
-        SELECT skus.sku, skus.on_hand, COALESCE(SUM(held_lines.quantity), 0)
-        FROM skus
-        LEFT JOIN (
-            SELECT order_lines.sku, order_lines.quantity
-            FROM orders
-            JOIN order_lines USING (order_id)
-            WHERE orders.status = 'held' AND orders.held_at > ?1
-        ) AS held_lines USING (sku)
-        GROUP BY skus.sku
-        ",
-    )?;
-    let levels = statement.query_map([_hold_cutoff(now)], |row| {
-        let level = Level {
-            on_hand: row.get(1)?,
-            held: row.get(2)?,
-        };
-        Ok((row.get(0)?, level))
-    })?;
-    levels.collect()
-}
-
-/// A hold counts only when it was made after this time.
-fn _hold_cutoff(now: i64) -> i64 {
-    now - HOLD_SECONDS
-}
-```
-
-**without** - [`src/orders.rs`](examples/stock/without/src/orders.rs), [`src/inventory.rs`](examples/stock/without/src/inventory.rs)
-
-```rust
-/// Loads the on-hand count for each line, and refuses an unknown SKU.
-fn _load_stock<'a>(
-    transaction: &Transaction,
-    lines: &'a OrderLines,
-) -> Result<BTreeMap<&'a str, i64>, StockError> {
-    let mut stock = BTreeMap::new();
-    for sku in lines.keys() {
-        let on_hand = require_on_hand(transaction, sku)?;
-        stock.insert(sku.as_str(), on_hand);
-    }
-    Ok(stock)
-}
-
-fn _expire_holds(transaction: &Transaction, now: i64) -> Result<(), StockError> {
-    transaction.execute(
-        r#"
-        UPDATE orders SET status = 'expired'
-        WHERE status = 'held' AND held_at <= :expiry_cutoff
-        "#,
-        named_params! { ":expiry_cutoff": expiry_cutoff(now) },
-    )?;
-    Ok(())
-}
-
-fn _find_shortages(
-    lines: &OrderLines,
-    stock: &BTreeMap<&str, i64>,
-    held_by_sku: &BTreeMap<String, i64>,
-) -> Vec<Shortage> {
-    let mut shortages = Vec::new();
-    for (sku, &wanted) in lines {
-        let held = held_by_sku.get(sku).copied().unwrap_or(0);
-        let available = stock[sku.as_str()] - held;
+        let available = stock::load_level(transaction, now, sku)?.available();
         if wanted > available {
             shortages.push(Shortage {
                 sku: sku.clone(),
@@ -209,28 +76,72 @@ fn _find_shortages(
             });
         }
     }
-    shortages
+
+    if !shortages.is_empty() {
+        return Err(Failure::SHORT_STOCK(shortages));
+    }
+    Ok(())
+}
+```
+
+**without** - [`src/commands.rs`](examples/stock/without/src/commands.rs)
+
+```rust
+fn _reserve_order(
+    connection: &Connection,
+    order_id: &str,
+    lines: &[Line],
+    now: i64,
+) -> Result<String, StockError> {
+    let order = find_order(connection, order_id, now)?;
+    if let Some(active_order) = order.filter(_is_active) {
+        return _repeat_reserve(order_id, &active_order, lines);
+    }
+
+    // Store the expiry before other orders can take the released stock. Without this, a process
+    // with an earlier clock could still confirm the old hold.
+    expire_holds(connection, now)?;
+    let shortages = _find_shortages(connection, lines, now)?;
+    if !shortages.is_empty() {
+        return Err(StockError::SHORT(shortages));
+    }
+    save_hold(connection, order_id, lines, now)?;
+    Ok(String::new())
 }
 
-/// A hold is live if and only if its `held_at` is greater than this cutoff.
-pub fn expiry_cutoff(now: i64) -> i64 {
-    now - HOLD_SECONDS
+/// An active order keeps its lines. Any other order can be reserved again.
+fn _is_active(order: &Order) -> bool {
+    match order.status {
+        OrderStatus::HELD | OrderStatus::CONFIRMED => true,
+        OrderStatus::CANCELLED | OrderStatus::EXPIRED => false,
+    }
 }
 
-/// Held quantity by SKU. The only query that decides which holds count.
-pub fn load_held(transaction: &Transaction, now: i64) -> Result<BTreeMap<String, i64>, StockError> {
-    let mut statement = transaction.prepare(
-        r#"
-        SELECT order_lines.sku, SUM(order_lines.quantity)
-        FROM orders
-        JOIN order_lines ON order_lines.order_id = orders.order_id
-        WHERE orders.status = 'held' AND orders.held_at > :expiry_cutoff
-        GROUP BY order_lines.sku
-        "#,
-    )?;
-    let parameters = named_params! { ":expiry_cutoff": expiry_cutoff(now) };
-    let rows = statement.query_map(parameters, |row| Ok((row.get(0)?, row.get(1)?)))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+/// Changes nothing, so a repeat does not extend the hold.
+fn _repeat_reserve(order_id: &str, order: &Order, lines: &[Line]) -> Result<String, StockError> {
+    if order.lines != lines {
+        return Err(StockError::LINES_DIFFER(order_id.to_owned()));
+    }
+    Ok(String::new())
+}
+
+fn _find_shortages(
+    connection: &Connection,
+    lines: &[Line],
+    now: i64,
+) -> Result<Vec<Shortage>, StockError> {
+    let mut shortages = Vec::new();
+    for line in lines {
+        let available = _require_level(connection, &line.sku, now)?.available();
+        if line.qty > available {
+            shortages.push(Shortage {
+                sku: line.sku.clone(),
+                wanted: line.qty,
+                available,
+            });
+        }
+    }
+    Ok(shortages)
 }
 ```
 
@@ -239,116 +150,108 @@ pub fn load_held(transaction: &Transaction, now: i64) -> Result<BTreeMap<String,
 <details>
 <summary><b>Confirm an order</b></summary>
 
-**fmplan** - [`src/ledger.rs`](examples/stock/fmplan/src/ledger.rs)
+**fmplan** - [`src/orders.rs`](examples/stock/fmplan/src/orders.rs), [`src/stock.rs`](examples/stock/fmplan/src/stock.rs)
 
 ```rust
-/// Turns a hold into a sale.
-pub fn confirm_order(tx: &Transaction, order_id: &str, now: i64) -> Result<(), Refusal> {
-    let order = load_order(tx, order_id, now)?;
+/// Turns a live hold into a sale. A repeat for a confirmed order changes nothing.
+pub fn confirm_order(transaction: &Transaction, now: i64, order_id: &str) -> Result<(), Failure> {
+    let order = load_order(transaction, now, order_id)?;
     match order.status {
-        OrderStatus::HELD => Ok(_sell_lines(tx, order_id, &order.lines, now)?),
+        OrderStatus::HELD => {
+            _save_status(transaction, order_id, OrderStatus::CONFIRMED)?;
+            stock::record_sale(transaction, now, order_id, &order.lines)
+        }
         OrderStatus::CONFIRMED => Ok(()),
-        OrderStatus::CANCELLED | OrderStatus::EXPIRED => Err(Refusal::NOT_CONFIRMABLE {
+        OrderStatus::CANCELLED | OrderStatus::EXPIRED => Err(Failure::WRONG_STATUS {
             order_id: order_id.to_string(),
             status: order.status,
         }),
     }
 }
 
-fn _sell_lines(
-    tx: &Transaction,
+/// Takes every line off the shelf and records one change per line.
+/// Does not look at the hold: the caller has already checked it.
+pub fn record_sale(
+    transaction: &Transaction,
+    now: i64,
     order_id: &str,
     lines: &OrderLines,
-    now: i64,
-) -> rusqlite::Result<()> {
-    for (sku, quantity) in lines {
-        let sale = StockChange {
-            changed_at: now,
-            change: -i64::from(*quantity),
-            order_id: Some(order_id.to_string()),
-        };
-        _change_stock(tx, sku, &sale)?;
-    }
-    _set_status(tx, order_id, OrderStatus::CONFIRMED)
-}
-
-/// Changes the on-hand count and records the change. Nothing else writes either one.
-fn _change_stock(tx: &Transaction, sku: &str, change: &StockChange) -> rusqlite::Result<()> {
-    tx.execute(
-        "UPDATE skus SET on_hand = on_hand + ?2 WHERE sku = ?1",
-        params![sku, change.change],
-    )?;
-    tx.execute(
+) -> Result<(), Failure> {
+    let mut update_statement = transaction.prepare(
         "
-        INSERT INTO stock_changes (sku, changed_at, change, order_id)
-        VALUES (?1, ?2, ?3, ?4)
+        UPDATE skus
+        SET on_hand = on_hand - :quantity
+        WHERE sku = :sku
         ",
-        params![sku, change.changed_at, change.change, change.order_id],
     )?;
+    let mut insert_statement = transaction.prepare(
+        "
+        INSERT INTO stock_changes (sku, epoch, change, order_id)
+        VALUES (:sku, :now, -:quantity, :order_id)
+        ",
+    )?;
+    for (sku, quantity) in lines {
+        update_statement.execute(named_params! { ":sku": sku, ":quantity": quantity })?;
+        insert_statement.execute(named_params! {
+            ":sku": sku,
+            ":now": now,
+            ":quantity": quantity,
+            ":order_id": order_id,
+        })?;
+    }
     Ok(())
 }
 ```
 
-**without** - [`src/orders.rs`](examples/stock/without/src/orders.rs), [`src/inventory.rs`](examples/stock/without/src/inventory.rs)
+**without** - [`src/commands.rs`](examples/stock/without/src/commands.rs), [`src/ledger.rs`](examples/stock/without/src/ledger.rs)
 
 ```rust
-pub fn confirm_order(
-    transaction: &Transaction,
-    order_id: &str,
-    now: i64,
-) -> Result<(), StockError> {
-    let order = _require_order(transaction, order_id, now)?;
+fn _confirm_order(connection: &Connection, order_id: &str, now: i64) -> Result<String, StockError> {
+    let order = _require_order(connection, order_id, now)?;
     match order.status {
-        OrderStatus::CONFIRMED => Ok(()),
-        OrderStatus::EXPIRED | OrderStatus::CANCELLED => Err(StockError::ORDER_CLOSED {
+        OrderStatus::HELD => _sell_lines(connection, order_id, &order.lines, now),
+        OrderStatus::CONFIRMED => Ok(String::new()),
+        OrderStatus::CANCELLED | OrderStatus::EXPIRED => Err(StockError::CANNOT_CONFIRM {
             order_id: order_id.to_owned(),
             status: order.status,
-            action: OrderAction::CONFIRM,
         }),
-        OrderStatus::HELD => _sell_lines(transaction, order_id, &order.lines, now),
     }
 }
 
 fn _sell_lines(
-    transaction: &Transaction,
+    connection: &Connection,
     order_id: &str,
-    lines: &OrderLines,
+    lines: &[Line],
     now: i64,
-) -> Result<(), StockError> {
-    for (sku, quantity) in lines {
-        let change = StockChange {
-            sku,
-            quantity_change: -quantity,
-            changed_at: now,
-            kind: ChangeKind::CONFIRMED { order_id },
-        };
-        change_stock(transaction, &change)?;
+) -> Result<String, StockError> {
+    set_status(connection, order_id, OrderStatus::CONFIRMED)?;
+    for line in lines {
+        record_change(
+            connection,
+            &StockChange {
+                sku: line.sku.clone(),
+                changed_at: now,
+                kind: ChangeKind::CONFIRMED,
+                change: -line.qty,
+                order_id: Some(order_id.to_owned()),
+            },
+        )?;
     }
-    _store_status(transaction, order_id, OrderStatus::CONFIRMED)
+    Ok(String::new())
 }
 
-/// The only code that writes `on_hand` or `stock_changes`.
-/// It writes both, so the history always adds up to the on-hand count.
-pub fn change_stock(transaction: &Transaction, change: &StockChange) -> Result<(), StockError> {
-    let (kind_text, order_id) = match change.kind {
-        ChangeKind::RECEIVED => ("received", None),
-        ChangeKind::CONFIRMED { order_id } => ("confirmed", Some(order_id)),
-    };
-    transaction.execute(
-        "UPDATE skus SET on_hand = on_hand + :quantity_change WHERE sku = :sku",
-        named_params! { ":quantity_change": change.quantity_change, ":sku": change.sku },
-    )?;
-    transaction.execute(
-        r#"
-        INSERT INTO stock_changes (sku, changed_at, kind, quantity_change, order_id)
-        VALUES (:sku, :changed_at, :kind, :quantity_change, :order_id)
-        "#,
+pub fn record_change(connection: &Connection, change: &StockChange) -> Result<(), StockError> {
+    connection.execute(
+        "
+        INSERT INTO stock_changes (sku, changed_at, kind, change, order_id)
+        VALUES (:sku, :changed_at, :kind, :change, :order_id)
+        ",
         named_params! {
             ":sku": change.sku,
             ":changed_at": change.changed_at,
-            ":kind": kind_text,
-            ":quantity_change": change.quantity_change,
-            ":order_id": order_id,
+            ":kind": change.kind.as_text(),
+            ":change": change.change,
+            ":order_id": change.order_id,
         },
     )?;
     Ok(())
@@ -360,76 +263,96 @@ pub fn change_stock(transaction: &Transaction, change: &StockChange) -> Result<(
 <details>
 <summary><b>Load an order</b></summary>
 
-**fmplan** - [`src/ledger.rs`](examples/stock/fmplan/src/ledger.rs)
+**fmplan** - [`src/orders.rs`](examples/stock/fmplan/src/orders.rs)
 
 ```rust
-pub fn load_order(tx: &Transaction, order_id: &str, now: i64) -> Result<Order, Refusal> {
-    _find_order(tx, order_id, now)?.ok_or_else(|| Refusal::UNKNOWN_ORDER(order_id.to_string()))
+/// The status is the status at `now`, so it can be EXPIRED. Fails with UNKNOWN_ORDER.
+pub fn load_order(transaction: &Transaction, now: i64, order_id: &str) -> Result<Order, Failure> {
+    _find_order(transaction, now, order_id)?
+        .ok_or_else(|| Failure::UNKNOWN_ORDER(order_id.to_string()))
 }
 
-fn _find_order(tx: &Transaction, order_id: &str, now: i64) -> rusqlite::Result<Option<Order>> {
-    let stored_order = tx
-        .query_row(
-            "SELECT status, held_at FROM orders WHERE order_id = ?1",
-            [order_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-        )
-        .optional()?;
-    let Some((stored_status, held_at)) = stored_order else {
-        return Ok(None);
-    };
-    let status = match stored_status.as_str() {
-        "held" if held_at > _hold_cutoff(now) => OrderStatus::HELD,
-        "held" => OrderStatus::EXPIRED,
-        "confirmed" => OrderStatus::CONFIRMED,
-        "cancelled" => OrderStatus::CANCELLED,
-        _ => unreachable!("the CHECK on orders.status permits no other text"),
-    };
-
-    let mut statement = tx.prepare("SELECT sku, quantity FROM order_lines WHERE order_id = ?1")?;
-    let lines = statement
-        .query_map([order_id], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<OrderLines>>()?;
-    Ok(Some(Order { status, lines }))
-}
-```
-
-**without** - [`src/orders.rs`](examples/stock/without/src/orders.rs)
-
-```rust
-fn _require_order(
+/// Same as load_order, but gives None for an unknown order.
+fn _find_order(
     transaction: &Transaction,
-    order_id: &str,
     now: i64,
-) -> Result<Order, StockError> {
-    _load_order(transaction, order_id, now)?
-        .ok_or_else(|| StockError::UNKNOWN_ORDER(order_id.to_owned()))
-}
-
-/// Reports an overdue hold as `EXPIRED`, also when the database still stores it as `held`.
-fn _load_order(
-    transaction: &Transaction,
     order_id: &str,
-    now: i64,
-) -> Result<Option<Order>, StockError> {
-    let stored_order = transaction
+) -> Result<Option<Order>, Failure> {
+    let status = transaction
         .query_row(
-            "SELECT status, held_at FROM orders WHERE order_id = :order_id",
+            "SELECT status, expires_at FROM orders WHERE order_id = :order_id",
             named_params! { ":order_id": order_id },
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                let stored_status: String = row.get("status")?;
+                let is_live = row.get::<_, i64>("expires_at")? > now;
+                Ok(_parse_status(&stored_status, is_live))
+            },
         )
         .optional()?;
-    let Some((stored_status, held_at)) = stored_order else {
+    let Some(status) = status else {
         return Ok(None);
     };
-    let status = _apply_expiry(stored_status, held_at, now);
+
     let lines = _load_lines(transaction, order_id)?;
     Ok(Some(Order { status, lines }))
 }
 
-fn _apply_expiry(stored_status: OrderStatus, held_at: i64, now: i64) -> OrderStatus {
+fn _parse_status(stored_status: &str, is_live: bool) -> OrderStatus {
     match stored_status {
-        OrderStatus::HELD if held_at <= expiry_cutoff(now) => OrderStatus::EXPIRED,
+        "held" if is_live => OrderStatus::HELD,
+        "held" => OrderStatus::EXPIRED,
+        "confirmed" => OrderStatus::CONFIRMED,
+        "cancelled" => OrderStatus::CANCELLED,
+        _ => unreachable!("the CHECK on orders.status refuses {stored_status:?}"),
+    }
+}
+
+fn _load_lines(transaction: &Transaction, order_id: &str) -> Result<OrderLines, Failure> {
+    let mut statement =
+        transaction.prepare("SELECT sku, quantity FROM order_lines WHERE order_id = :order_id")?;
+    let lines = statement
+        .query_map(named_params! { ":order_id": order_id }, |row| {
+            Ok((row.get("sku")?, row.get("quantity")?))
+        })?
+        .collect::<Result<OrderLines, _>>()?;
+    Ok(lines)
+}
+```
+
+**without** - [`src/commands.rs`](examples/stock/without/src/commands.rs), [`src/orders.rs`](examples/stock/without/src/orders.rs)
+
+```rust
+fn _require_order(connection: &Connection, order_id: &str, now: i64) -> Result<Order, StockError> {
+    find_order(connection, order_id, now)?
+        .ok_or_else(|| StockError::UNKNOWN_ORDER(order_id.to_owned()))
+}
+
+/// Returns the order with its effective status: a hold that ran out is `EXPIRED`, also when no
+/// command has stored that yet.
+pub fn find_order(
+    connection: &Connection,
+    order_id: &str,
+    now: i64,
+) -> Result<Option<Order>, StockError> {
+    let stored_order: Option<(OrderStatus, i64)> = connection
+        .query_row(
+            "SELECT status, held_at FROM orders WHERE order_id = :order_id",
+            named_params! { ":order_id": order_id },
+            |row| Ok((row.get("status")?, row.get("held_at")?)),
+        )
+        .optional()?;
+    let Some((stored_status, held_at)) = stored_order else {
+        return Ok(None);
+    };
+    Ok(Some(Order {
+        status: _derive_status(stored_status, held_at, now),
+        lines: _load_lines(connection, order_id)?,
+    }))
+}
+
+fn _derive_status(stored_status: OrderStatus, held_at: i64, now: i64) -> OrderStatus {
+    match stored_status {
+        OrderStatus::HELD if held_at <= hold_cutoff(now) => OrderStatus::EXPIRED,
         OrderStatus::HELD
         | OrderStatus::CONFIRMED
         | OrderStatus::CANCELLED
@@ -437,12 +360,109 @@ fn _apply_expiry(stored_status: OrderStatus, held_at: i64, now: i64) -> OrderSta
     }
 }
 
-fn _load_lines(transaction: &Transaction, order_id: &str) -> Result<OrderLines, StockError> {
-    let mut statement =
-        transaction.prepare("SELECT sku, quantity FROM order_lines WHERE order_id = :order_id")?;
-    let parameters = named_params! { ":order_id": order_id };
-    let rows = statement.query_map(parameters, |row| Ok((row.get(0)?, row.get(1)?)))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+fn _load_lines(connection: &Connection, order_id: &str) -> Result<Vec<Line>, StockError> {
+    let mut statement = connection
+        .prepare("SELECT sku, qty FROM order_lines WHERE order_id = :order_id ORDER BY sku")?;
+    let lines = statement
+        .query_map(named_params! { ":order_id": order_id }, _read_line)?
+        .collect::<rusqlite::Result<Vec<Line>>>()?;
+    Ok(lines)
+}
+
+fn _read_line(row: &Row<'_>) -> rusqlite::Result<Line> {
+    Ok(Line {
+        sku: row.get("sku")?,
+        qty: row.get("qty")?,
+    })
+}
+```
+
+</details>
+
+<details>
+<summary><b>Count the stock of a SKU</b></summary>
+
+**fmplan** - [`src/stock.rs`](examples/stock/fmplan/src/stock.rs)
+
+```rust
+pub struct StockLevel {
+    pub sku: String,
+    pub on_hand: i64,
+    pub held: i64,
+}
+
+impl StockLevel {
+    pub fn available(&self) -> i64 {
+        self.on_hand - self.held
+    }
+}
+
+/// Counts the live holds of all orders. Fails with UNKNOWN_SKU.
+pub fn load_level(transaction: &Transaction, now: i64, sku: &str) -> Result<StockLevel, Failure> {
+    let level = transaction
+        .query_row(
+            "
+            SELECT
+                on_hand,
+                (
+                    SELECT coalesce(sum(order_lines.quantity), 0)
+                    FROM orders
+                    JOIN order_lines ON order_lines.order_id = orders.order_id
+                    WHERE orders.status = 'held'
+                      AND orders.expires_at > :now
+                      AND order_lines.sku = skus.sku
+                ) AS held
+            FROM skus
+            WHERE sku = :sku
+            ",
+            named_params! { ":now": now, ":sku": sku },
+            |row| {
+                Ok(StockLevel {
+                    sku: sku.to_string(),
+                    on_hand: row.get("on_hand")?,
+                    held: row.get("held")?,
+                })
+            },
+        )
+        .optional()?;
+    level.ok_or_else(|| Failure::UNKNOWN_SKU(sku.to_string()))
+}
+```
+
+**without** - [`src/ledger.rs`](examples/stock/without/src/ledger.rs)
+
+```rust
+pub struct Level {
+    pub on_hand: i64,
+    pub held: i64,
+}
+
+impl Level {
+    pub fn available(&self) -> i64 {
+        self.on_hand - self.held
+    }
+}
+
+/// Returns `None` for an unknown SKU. This is the only definition of availability.
+pub fn load_level(
+    connection: &Connection,
+    sku: &str,
+    now: i64,
+) -> Result<Option<Level>, StockError> {
+    // SQLite uses the partial index `held_orders` only with the literal 'held'.
+    let (on_hand, held): (Option<i64>, i64) = connection.query_row(
+        "
+        SELECT
+            (SELECT SUM(change) FROM stock_changes WHERE sku = :sku),
+            (SELECT COALESCE(SUM(l.qty), 0)
+               FROM orders o
+               JOIN order_lines l ON l.order_id = o.order_id
+              WHERE o.status = 'held' AND o.held_at > :cutoff AND l.sku = :sku)
+        ",
+        named_params! { ":sku": sku, ":cutoff": hold_cutoff(now) },
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(on_hand.map(|on_hand| Level { on_hand, held }))
 }
 ```
 
@@ -451,48 +471,52 @@ fn _load_lines(transaction: &Transaction, order_id: &str) -> Result<OrderLines, 
 <details>
 <summary><b>Test: the last items</b></summary>
 
-**fmplan** - [`tests/concurrency.rs`](examples/stock/fmplan/tests/concurrency.rs)
+**fmplan** - [`tests/cli.rs`](examples/stock/fmplan/tests/cli.rs)
 
 ```rust
 #[test]
-fn t02_last_items_once() {
-    let shop = Shop::new("t02");
-    shop.run("receive A 10").accepted();
-    let commands: Vec<String> = (0..50)
-        .map(|index| format!("reserve O{index} A=1"))
+fn reserves_last_items() {
+    let shop = Shop::create("reserves_last_items");
+    shop.accept(10, "receive W 10");
+    let commands = (0..50)
+        .map(|index| shop.build_command(&format!("reserve O{index} W=1 --now 20")))
         .collect();
 
-    let (held, short): (Vec<Finished>, Vec<Finished>) = shop
-        .run_together(&commands)
-        .into_iter()
-        .partition(|finished| finished.code == Some(0));
+    let outputs = shop.race(Duration::from_secs(1), commands);
 
-    assert_eq!(held.len(), 10);
-    assert_eq!(short.len(), 40);
-    for finished in short {
-        assert_eq!(finished.refused(), "short of A: wanted 1, available 0\n");
+    let (accepted, refused): (Vec<_>, Vec<_>) =
+        outputs.iter().partition(|output| output.status.success());
+    assert_eq!(accepted.len(), 10);
+    for output in refused {
+        assert_eq!(
+            check_refusal(output),
+            ["not enough W: wanted 1, available 0"]
+        );
     }
-    assert_eq!(shop.run("levels").accepted(), "A\t10\t10\t0\n");
+    assert_eq!(shop.accept(20, "levels"), "W\t10\t10\t0\n");
 }
 ```
 
-**without** - [`tests/concurrency.rs`](examples/stock/without/tests/concurrency.rs)
+**without** - [`tests/parallel_use.rs`](examples/stock/without/tests/parallel_use.rs)
 
 ```rust
 #[test]
-fn reserves_never_oversell() {
-    let shop = TestShop::create("reserves_never_oversell");
-    shop.succeed(1000, "receive X 10");
+fn parallel_reserves_never_oversell() {
+    let shop = TestShop::new();
+    shop.read_at(1000, &["receive", "A", "10"]);
     let commands: Vec<String> = (0..PROCESS_COUNT)
-        .map(|index| format!("reserve O{index} X=1"))
+        .map(|index| format!("reserve O{index} A=1 --now 1000"))
         .collect();
-    let outputs = run_together(&shop, 1000, &commands);
-    assert_eq!(count_successes(&outputs), 10);
-    for output in outputs.iter().filter(|output| !output.status.success()) {
-        let stderr = read_text(&output.stderr);
-        assert_eq!(stderr, "X: not enough stock, wanted 1, available 0\n");
+
+    let outcomes = shop.run_parallel(&commands);
+    let (accepted, refused): (Vec<Outcome>, Vec<Outcome>) = outcomes
+        .into_iter()
+        .partition(|outcome| outcome.code == Some(0));
+    assert_eq!(accepted.len(), 10);
+    for outcome in refused {
+        outcome.assert_refused("short A: wanted 1, available 0");
     }
-    assert_eq!(shop.succeed(1000, "levels"), "X\t10\t10\t0\n");
+    assert_eq!(shop.read_at(1000, &["levels"]), "A\t10\t10\t0\n");
 }
 ```
 

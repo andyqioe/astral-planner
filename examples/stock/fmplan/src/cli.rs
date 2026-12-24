@@ -1,20 +1,14 @@
-use std::num::NonZeroU32;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
-use crate::ledger::OrderLines;
-use crate::refusal::Refusal;
+use crate::failure::Failure;
 
-const COMMAND_USAGE: &str = "expected one of: receive SKU QTY, \
-    reserve ORDER SKU=QTY [SKU=QTY ...], confirm ORDER, cancel ORDER, levels, order ORDER, history SKU";
-
-pub struct Request {
-    pub db_path: PathBuf,
-    pub now: Option<i64>,
-    pub command: Command,
-}
+/// The lines of one order, sorted by SKU, with each SKU at most once.
+pub type OrderLines = BTreeMap<String, i64>;
 
 pub enum Command {
-    RECEIVE { sku: String, quantity: u32 },
+    RECEIVE { sku: String, quantity: i64 },
     RESERVE { order_id: String, lines: OrderLines },
     CONFIRM { order_id: String },
     CANCEL { order_id: String },
@@ -23,94 +17,105 @@ pub enum Command {
     HISTORY { sku: String },
 }
 
-/// Parses the arguments without the program name. Does not touch the database.
-pub fn parse_request(arguments: Vec<String>) -> Result<Request, Refusal> {
-    let mut words = arguments;
-    let db_text = _take_flag(&mut words, "--db")?;
-    let now_text = _take_flag(&mut words, "--now")?;
+pub struct Invocation {
+    pub db_path: PathBuf,
+    pub fixed_now: Option<i64>,
+    pub command: Command,
+}
 
-    let db_path = db_text.ok_or_else(|| _bad_usage("--db FILE is missing"))?;
-    let now = now_text.map(|text| _parse_now(&text)).transpose()?;
-    Ok(Request {
-        db_path: PathBuf::from(db_path),
-        now,
+/// Turns the arguments after the program name into an Invocation. Does not touch the file.
+pub fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, Failure> {
+    let mut db_path = None;
+    let mut fixed_now = None;
+    let mut words = Vec::new();
+
+    while let Some(argument) = args.next() {
+        match argument.to_str() {
+            Some("--db") => db_path = Some(PathBuf::from(_require_value(args.next())?)),
+            Some("--now") => fixed_now = Some(_parse_clock(_require_value(args.next())?)?),
+            _ => words.push(_decode_text(argument)?),
+        }
+    }
+
+    Ok(Invocation {
+        db_path: db_path.ok_or(Failure::BAD_USAGE)?,
+        fixed_now,
         command: _parse_command(&words)?,
     })
 }
 
-/// Removes `flag` and its value from any position in `words`.
-fn _take_flag(words: &mut Vec<String>, flag: &str) -> Result<Option<String>, Refusal> {
-    let Some(position) = words.iter().position(|word| word == flag) else {
-        return Ok(None);
-    };
-    words.remove(position);
-    // SQLite opens a throwaway database for an empty path, so an empty value is refused too.
-    let has_value = words.get(position).is_some_and(|value| !value.is_empty());
-    if !has_value {
-        return Err(_bad_usage(&format!("{flag} needs a value")));
-    }
-    let value = words.remove(position);
-    if words.iter().any(|word| word == flag) {
-        return Err(_bad_usage(&format!("{flag} is given twice")));
-    }
-    Ok(Some(value))
-}
-
-fn _parse_now(text: &str) -> Result<i64, Refusal> {
-    text.parse()
-        .ok()
-        .filter(|now| *now >= 0)
-        .ok_or_else(|| _bad_usage("--now needs a whole number of at least 0"))
-}
-
-fn _parse_command(words: &[String]) -> Result<Command, Refusal> {
+fn _parse_command(words: &[String]) -> Result<Command, Failure> {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["receive", sku, quantity] => Ok(Command::RECEIVE {
-            sku: sku.to_string(),
+            sku: _parse_name(sku)?,
             quantity: _parse_quantity(quantity)?,
         }),
-        ["reserve", order_id, first_line, more_lines @ ..] => Ok(Command::RESERVE {
-            order_id: order_id.to_string(),
-            lines: _parse_lines(first_line, more_lines)?,
+        ["reserve", order_id, lines @ ..] if !lines.is_empty() => Ok(Command::RESERVE {
+            order_id: _parse_name(order_id)?,
+            lines: _parse_lines(lines)?,
         }),
         ["confirm", order_id] => Ok(Command::CONFIRM {
-            order_id: order_id.to_string(),
+            order_id: _parse_name(order_id)?,
         }),
         ["cancel", order_id] => Ok(Command::CANCEL {
-            order_id: order_id.to_string(),
+            order_id: _parse_name(order_id)?,
         }),
         ["levels"] => Ok(Command::LEVELS),
         ["order", order_id] => Ok(Command::ORDER {
-            order_id: order_id.to_string(),
+            order_id: _parse_name(order_id)?,
         }),
         ["history", sku] => Ok(Command::HISTORY {
-            sku: sku.to_string(),
+            sku: _parse_name(sku)?,
         }),
-        _ => Err(_bad_usage(COMMAND_USAGE)),
+        _ => Err(Failure::BAD_USAGE),
     }
 }
 
-fn _parse_lines(first_line: &str, more_lines: &[&str]) -> Result<OrderLines, Refusal> {
+fn _parse_lines(texts: &[&str]) -> Result<OrderLines, Failure> {
     let mut lines = OrderLines::new();
-    for line in std::iter::once(&first_line).chain(more_lines) {
-        let (sku, quantity) = line
-            .rsplit_once('=')
-            .ok_or_else(|| _bad_usage(&format!("not SKU=QTY: {}", line.escape_debug())))?;
-        let previous = lines.insert(sku.to_string(), _parse_quantity(quantity)?);
-        if previous.is_some() {
-            return Err(Refusal::REPEATED_SKU(sku.to_string()));
+    for text in texts {
+        // The last `=` splits the line, so that a SKU can contain `=`.
+        let (sku, quantity) = text.rsplit_once('=').ok_or(Failure::BAD_USAGE)?;
+        let previous_quantity = lines.insert(_parse_name(sku)?, _parse_quantity(quantity)?);
+        if previous_quantity.is_some() {
+            return Err(Failure::DUPLICATE_SKU(sku.to_string()));
         }
     }
     Ok(lines)
 }
 
-fn _parse_quantity(text: &str) -> Result<u32, Refusal> {
-    text.parse::<NonZeroU32>()
-        .map(NonZeroU32::get)
-        .map_err(|_| Refusal::BAD_QUANTITY(text.to_string()))
+/// Refuses an empty value too: SQLite opens a throwaway database for an empty path.
+fn _require_value(value: Option<OsString>) -> Result<OsString, Failure> {
+    value
+        .filter(|text| !text.is_empty())
+        .ok_or(Failure::BAD_USAGE)
 }
 
-fn _bad_usage(problem: &str) -> Refusal {
-    Refusal::BAD_USAGE(problem.to_string())
+fn _decode_text(argument: OsString) -> Result<String, Failure> {
+    argument.into_string().map_err(|_| Failure::BAD_USAGE)
+}
+
+/// The `u32` range refuses negative values and values in milliseconds.
+fn _parse_clock(value: OsString) -> Result<i64, Failure> {
+    let text = _decode_text(value)?;
+    match text.parse::<u32>() {
+        Ok(epoch) => Ok(i64::from(epoch)),
+        Err(_) => Err(Failure::BAD_CLOCK(text)),
+    }
+}
+
+/// A tab or a line break in a name would corrupt the output.
+fn _parse_name(text: &str) -> Result<String, Failure> {
+    if text.is_empty() || text.contains(char::is_control) {
+        return Err(Failure::BAD_NAME(text.to_string()));
+    }
+    Ok(text.to_string())
+}
+
+fn _parse_quantity(text: &str) -> Result<i64, Failure> {
+    match text.parse::<i64>() {
+        Ok(quantity) if quantity > 0 => Ok(quantity),
+        _ => Err(Failure::BAD_QUANTITY(text.to_string())),
+    }
 }

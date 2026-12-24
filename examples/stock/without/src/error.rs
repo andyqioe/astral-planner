@@ -1,137 +1,117 @@
+//! Every reason for which a command can fail.
+
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
 
-use crate::cli::{CommandName, CommandOption};
-use crate::orders::{OrderAction, OrderStatus, Shortage};
+use crate::orders::{OrderStatus, Shortage};
 
-const EXIT_REFUSED: u8 = 1;
-const EXIT_FAILED: u8 = 2;
+const USAGE_LINE: &str = "usage: stock --db FILE [--now EPOCH_SECONDS] (receive SKU QTY | reserve ORDER SKU=QTY... | confirm ORDER | cancel ORDER | levels | order ORDER | history SKU)";
 
 #[derive(Debug)]
 pub enum StockError {
-    USAGE(UsageProblem),
+    USAGE,
+    NOT_UTF8(OsString),
+    UNKNOWN_OPTION(String),
+    REPEATED_OPTION(&'static str),
+    MISSING_VALUE(&'static str),
+    MISSING_DB,
+    BAD_NAME(String),
+    BAD_LINE(String),
+    BAD_QUANTITY(String),
+    BAD_TIME(String),
+    DUPLICATE_SKU(String),
     UNKNOWN_SKU(String),
     UNKNOWN_ORDER(String),
-    STOCK_SHORT(Vec<Shortage>),
-    STOCK_OVERFLOW(String),
     LINES_DIFFER(String),
-    ORDER_CLOSED {
+    CANNOT_CONFIRM {
         order_id: String,
         status: OrderStatus,
-        action: OrderAction,
     },
+    CANNOT_CANCEL {
+        order_id: String,
+    },
+    SHORT(Vec<Shortage>),
+    STOCK_OVERFLOW(String),
+    BAD_CLOCK,
+    NEWER_DATABASE,
     DATABASE(rusqlite::Error),
-    NEWER_SCHEMA,
-    CLOCK,
     OUTPUT(io::Error),
 }
 
-#[derive(Debug)]
-pub enum UsageProblem {
-    MISSING_COMMAND,
-    UNKNOWN_COMMAND(String),
-    WRONG_ARGUMENTS(CommandName),
-    MISSING_DB,
-    MISSING_VALUE(CommandOption),
-    REPEATED_OPTION(CommandOption),
-    UNKNOWN_OPTION(String),
-    NOT_UTF8(OsString),
-    BAD_NAME(String),
-    BAD_QUANTITY(String),
-    BAD_TIME(String),
-    BAD_LINE(String),
-    DUPLICATE_SKU(String),
-}
-
-impl StockError {
-    /// 1 means refused. 2 means a technical failure.
-    pub fn exit_code(&self) -> u8 {
-        match self {
-            Self::USAGE(_)
-            | Self::UNKNOWN_SKU(_)
-            | Self::UNKNOWN_ORDER(_)
-            | Self::STOCK_SHORT(_)
-            | Self::STOCK_OVERFLOW(_)
-            | Self::LINES_DIFFER(_)
-            | Self::ORDER_CLOSED { .. } => EXIT_REFUSED,
-            Self::DATABASE(_) | Self::NEWER_SCHEMA | Self::CLOCK | Self::OUTPUT(_) => EXIT_FAILED,
-        }
-    }
-}
-
 impl fmt::Display for StockError {
-    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::USAGE(problem) => write!(formatter, "{problem}"),
-            Self::UNKNOWN_SKU(sku) => write!(formatter, "{sku}: unknown SKU"),
-            Self::UNKNOWN_ORDER(order_id) => write!(formatter, "{order_id}: unknown order"),
-            Self::STOCK_SHORT(shortages) => {
-                let messages: Vec<String> = shortages.iter().map(Shortage::to_string).collect();
-                write!(formatter, "{}", messages.join("\n"))
+            Self::USAGE => write!(formatter, "{USAGE_LINE}"),
+            Self::NOT_UTF8(argument) => {
+                write!(formatter, "argument {argument:?} is not valid UTF-8")
             }
-            Self::LINES_DIFFER(order_id) => {
+            Self::UNKNOWN_OPTION(option) => write!(formatter, "unknown option {option:?}"),
+            Self::REPEATED_OPTION(option) => {
+                write!(formatter, "option {option} is given more than once")
+            }
+            Self::MISSING_VALUE(option) => write!(formatter, "option {option} needs a value"),
+            Self::MISSING_DB => write!(formatter, "option --db FILE is missing"),
+            Self::BAD_NAME(name) => write!(
+                formatter,
+                "bad SKU or order id {name:?}: it must not be empty or contain control characters"
+            ),
+            Self::BAD_LINE(line) => write!(formatter, "bad line {line:?}: write it as SKU=QTY"),
+            Self::BAD_QUANTITY(qty) => write!(
+                formatter,
+                "bad quantity {qty:?}: it must be a whole number above zero"
+            ),
+            Self::BAD_TIME(time) => write!(
+                formatter,
+                "bad --now value {time:?}: it must be whole epoch seconds"
+            ),
+            Self::DUPLICATE_SKU(sku) => write!(formatter, "SKU {sku:?} is given more than once"),
+            Self::UNKNOWN_SKU(sku) => write!(formatter, "unknown SKU {sku:?}"),
+            Self::UNKNOWN_ORDER(order_id) => write!(formatter, "unknown order {order_id:?}"),
+            Self::LINES_DIFFER(order_id) => write!(
+                formatter,
+                "order {order_id:?} already exists with different lines"
+            ),
+            Self::CANNOT_CONFIRM { order_id, status } => write!(
+                formatter,
+                "cannot confirm order {order_id:?}: it is {}",
+                status.as_text()
+            ),
+            Self::CANNOT_CANCEL { order_id } => write!(
+                formatter,
+                "cannot cancel order {order_id:?}: it is confirmed"
+            ),
+            Self::SHORT(shortages) => _write_shortages(formatter, shortages),
+            Self::STOCK_OVERFLOW(sku) => {
                 write!(
                     formatter,
-                    "{order_id}: order already exists with different lines"
+                    "the on-hand count of SKU {sku:?} would be too large"
                 )
             }
-            Self::ORDER_CLOSED {
-                order_id,
-                status,
-                action,
-            } => {
-                let status_text = status.as_text();
-                let action_text = action.as_text();
-                write!(
-                    formatter,
-                    "{order_id}: cannot {action_text}, order is {status_text}"
-                )
-            }
-            Self::STOCK_OVERFLOW(sku) => write!(formatter, "{sku}: on-hand count is too large"),
-            Self::DATABASE(error) => write!(formatter, "database error: {error}"),
-            Self::NEWER_SCHEMA => {
+            Self::BAD_CLOCK => write!(formatter, "the system clock is outside the valid range"),
+            Self::NEWER_DATABASE => {
                 write!(formatter, "a newer version of stock made this database")
             }
-            Self::CLOCK => write!(formatter, "the system clock is not usable"),
+            Self::DATABASE(error) => write!(formatter, "database error: {error}"),
             Self::OUTPUT(error) => write!(formatter, "cannot write the output: {error}"),
         }
     }
 }
 
-// Rejected text is printed with {:?}, so an embedded newline cannot make a second line.
-impl fmt::Display for UsageProblem {
-    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Self::MISSING_COMMAND => write!(formatter, "missing command"),
-            Self::UNKNOWN_COMMAND(text) => write!(formatter, "unknown command {text:?}"),
-            Self::WRONG_ARGUMENTS(name) => {
-                write!(formatter, "usage: stock --db FILE {}", name.usage())
-            }
-            Self::MISSING_DB => write!(formatter, "missing --db FILE"),
-            Self::MISSING_VALUE(option) => {
-                write!(formatter, "missing value for {}", option.as_text())
-            }
-            Self::REPEATED_OPTION(option) => {
-                write!(formatter, "repeated option {}", option.as_text())
-            }
-            Self::UNKNOWN_OPTION(text) => write!(formatter, "unknown option {text:?}"),
-            Self::NOT_UTF8(text) => write!(formatter, "argument is not UTF-8: {text:?}"),
-            Self::BAD_NAME(text) => write!(formatter, "bad name {text:?}"),
-            Self::BAD_QUANTITY(text) => {
-                write!(
-                    formatter,
-                    "bad quantity {text:?}, expected a whole number above zero"
-                )
-            }
-            Self::BAD_TIME(text) => write!(formatter, "bad time {text:?}, expected epoch seconds"),
-            Self::BAD_LINE(text) => write!(formatter, "bad line {text:?}, expected SKU=QTY"),
-            Self::DUPLICATE_SKU(sku) => write!(formatter, "duplicate SKU {sku:?}"),
-        }
-    }
+/// Writes one line per short SKU, without a newline at the end.
+fn _write_shortages(formatter: &mut fmt::Formatter<'_>, shortages: &[Shortage]) -> fmt::Result {
+    let messages: Vec<String> = shortages.iter().map(_format_shortage).collect();
+    write!(formatter, "{}", messages.join("\n"))
 }
 
-impl std::error::Error for StockError {}
+fn _format_shortage(shortage: &Shortage) -> String {
+    let Shortage {
+        sku,
+        wanted,
+        available,
+    } = shortage;
+    format!("short {sku}: wanted {wanted}, available {available}")
+}
 
 impl From<rusqlite::Error> for StockError {
     fn from(error: rusqlite::Error) -> Self {
@@ -139,8 +119,8 @@ impl From<rusqlite::Error> for StockError {
     }
 }
 
-impl From<UsageProblem> for StockError {
-    fn from(problem: UsageProblem) -> Self {
-        Self::USAGE(problem)
+impl From<io::Error> for StockError {
+    fn from(error: io::Error) -> Self {
+        Self::OUTPUT(error)
     }
 }
